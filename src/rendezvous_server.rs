@@ -251,6 +251,26 @@ impl RendezvousServer {
         );
         log::info!("Listening on websocket {}", listener3.local_addr()?);
         log::info!("MAX_MESSAGE_KB={}", *MAX_MESSAGE >> 10);
+        // Optional built-in STUN responder; off unless STUN_PORT is set so existing deployments
+        // are unaffected.
+        if let Some(sp) = std::env::var("STUN_PORT")
+            .ok()
+            .and_then(|p| p.parse::<u16>().ok())
+        {
+            let ip = bind_addr.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+            let alt = std::env::var("STUN_ALT_IP")
+                .ok()
+                .and_then(|a| a.parse::<IpAddr>().ok())
+                .zip(
+                    std::env::var("STUN_ALT_PORT")
+                        .ok()
+                        .and_then(|p| p.parse::<u16>().ok()),
+                )
+                .map(|(ip, port)| SocketAddr::new(ip, port));
+            let stun_bind = SocketAddr::new(ip, sp);
+            tokio::spawn(crate::stun::run(stun_bind, alt));
+            log::info!("STUN responder enabled on udp {}", stun_bind);
+        }
         let test_addr = get_arg("TEST_HBBS");
         if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {
             ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);
@@ -662,6 +682,7 @@ impl RendezvousServer {
                     let mut msg_out = RendezvousMessage::new();
                     let mut res = TestNatResponse {
                         port: addr.port() as _,
+                        socket_addr: AddrMangle::encode(addr).into(),
                         ..Default::default()
                     };
                     if self.inner.serial > tar.serial {
@@ -1261,6 +1282,7 @@ impl RendezvousServer {
                             let mut msg_out = RendezvousMessage::new();
                             msg_out.set_test_nat_response(TestNatResponse {
                                 port: addr.port() as _,
+                                socket_addr: AddrMangle::encode(addr).into(),
                                 ..Default::default()
                             });
                             stream.send(&msg_out).await.ok();
