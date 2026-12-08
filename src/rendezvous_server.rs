@@ -791,7 +791,6 @@ impl RendezvousServer {
         key: &str,
         ws: bool,
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
-        let mut ph = ph;
         if !key.is_empty() && ph.licence_key != key {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
             let mut msg_out = RendezvousMessage::new();
@@ -838,7 +837,10 @@ impl RendezvousServer {
                     // https://github.com/rustdesk/rustdesk-server/issues/24
                     relay_server = self.inner.local_ip.clone()
                 }
-                ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
+                // A LAN/WAN mix used to be forced to SYMMETRIC here, which every client read as
+                // "relay only". Leave the classification the peer reported; the client still
+                // races relay against its punches, so a mixed pair that cannot punch falls back
+                // as before while one that can keeps its direct path.
             }
             let same_intranet: bool = !ws
                 && (peer_is_lan && is_lan || {
