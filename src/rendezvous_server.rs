@@ -116,6 +116,21 @@ fn max_message_kb(arg: &str) -> usize {
 use once_cell::sync::Lazy;
 use tokio::sync::Mutex as TokioMutex; // differentiate if needed
 #[derive(Clone)]
+/// Bound the punch candidates the server will relay to the other side: at most
+/// MAX_PUNCH_CANDIDATES addresses and 4 KB in total. The sender orders public candidates first,
+/// so truncation keeps the useful ones.
+fn limit_punch_candidates(mut candidates: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    const MAX_PUNCH_CANDIDATES: usize = 128;
+    const MAX_CANDIDATE_BYTES: usize = 4096;
+    let mut total = 0usize;
+    candidates.retain(|c| {
+        total += c.len();
+        total <= MAX_CANDIDATE_BYTES
+    });
+    candidates.truncate(MAX_PUNCH_CANDIDATES);
+    candidates
+}
+
 struct PunchReqEntry { tm: Instant, from_ip: String, to_ip: String, to_id: String }
 static PUNCH_REQS: Lazy<TokioMutex<VecDeque<PunchReqEntry>>> = Lazy::new(|| TokioMutex::new(VecDeque::new()));
 const PUNCH_REQ_DEDUPE_SEC: u64 = 60;
@@ -737,6 +752,12 @@ impl RendezvousServer {
             socket_addr: AddrMangle::encode(addr).into(),
             pk: self.get_pk(&phs.version, phs.id).await,
             relay_server: phs.relay_server.clone(),
+            upnp_port: phs.upnp_port,
+            socket_addr_v6: phs.socket_addr_v6,
+            webrtc_sdp_answer: phs.webrtc_sdp_answer,
+            nat_type_detail: phs.nat_type_detail,
+            candidates: limit_punch_candidates(phs.candidates),
+            punch_nonce: phs.punch_nonce,
             ..Default::default()
         };
         if let Ok(t) = phs.nat_type.enum_value() {
@@ -771,6 +792,7 @@ impl RendezvousServer {
             socket_addr: la.local_addr.clone(),
             pk: self.get_pk(&la.version, la.id).await,
             relay_server: la.relay_server,
+            socket_addr_v6: la.socket_addr_v6,
             ..Default::default()
         };
         p.set_is_local(true);
@@ -874,6 +896,14 @@ impl RendezvousServer {
                     socket_addr,
                     nat_type: ph.nat_type,
                     relay_server,
+                    udp_port: ph.udp_port,
+                    force_relay: ph.force_relay,
+                    upnp_port: ph.upnp_port,
+                    socket_addr_v6: ph.socket_addr_v6,
+                    webrtc_sdp_offer: ph.webrtc_sdp_offer,
+                    nat_type_detail: ph.nat_type_detail,
+                    candidates: limit_punch_candidates(ph.candidates),
+                    punch_nonce: ph.punch_nonce,
                     ..Default::default()
                 });
             }
