@@ -116,10 +116,12 @@ fn max_message_kb(arg: &str) -> usize {
 use once_cell::sync::Lazy;
 use tokio::sync::Mutex as TokioMutex; // differentiate if needed
 #[derive(Clone)]
+struct PunchReqEntry { tm: Instant, from_ip: String, to_ip: String, to_id: String }
+
 /// Bound the punch candidates the server will relay to the other side: at most
 /// MAX_PUNCH_CANDIDATES addresses and 4 KB in total. The sender orders public candidates first,
 /// so truncation keeps the useful ones.
-fn limit_punch_candidates(mut candidates: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+fn limit_punch_candidates(mut candidates: Vec<Bytes>) -> Vec<Bytes> {
     const MAX_PUNCH_CANDIDATES: usize = 128;
     const MAX_CANDIDATE_BYTES: usize = 4096;
     let mut total = 0usize;
@@ -130,8 +132,6 @@ fn limit_punch_candidates(mut candidates: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     candidates.truncate(MAX_PUNCH_CANDIDATES);
     candidates
 }
-
-struct PunchReqEntry { tm: Instant, from_ip: String, to_ip: String, to_id: String }
 static PUNCH_REQS: Lazy<TokioMutex<VecDeque<PunchReqEntry>>> = Lazy::new(|| TokioMutex::new(VecDeque::new()));
 const PUNCH_REQ_DEDUPE_SEC: u64 = 60;
 static PUNCH_REQ_MAX: Lazy<usize> =
