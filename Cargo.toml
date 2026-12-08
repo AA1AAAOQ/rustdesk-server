@@ -61,6 +61,11 @@ reqwest = { version = "0.12", features = ["blocking", "socks", "json", "native-t
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
 reqwest = { version = "0.12", features = ["blocking", "socks", "json", "rustls-tls", "rustls-tls-native-roots", "gzip"], default-features=false }
 
+# Build OpenSSL from source on Linux so the musl cross builds do not need a system OpenSSL that
+# the cross image does not ship (native-tls, pulled in by the WebSocket stack, needs it).
+[target.'cfg(target_os = "linux")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
 [build-dependencies]
 hbb_common = { path = "libs/hbb_common" }
 
