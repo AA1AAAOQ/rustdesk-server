@@ -86,7 +86,7 @@ mod tests {
         ex: &KeyExchange,
         server_pk: &sign::PublicKey,
         picked: u32,
-    ) -> ResultType<(KeyExchange, hbb_common::secretbox::Key, [u8; box_::PUBLICKEYBYTES])> {
+    ) -> ResultType<(KeyExchange, hbb_common::sodiumoxide::crypto::secretbox::Key, [u8; box_::PUBLICKEYBYTES])> {
         let their_pk = sign::verify(&ex.keys[0], server_pk)?;
         if their_pk.len() != box_::PUBLICKEYBYTES {
             bail!("wrong key length");
@@ -101,7 +101,7 @@ mod tests {
         }
         let mut server_ephemeral = [0u8; box_::PUBLICKEYBYTES];
         server_ephemeral.copy_from_slice(&their_pk);
-        let key = hbb_common::secretbox::gen_key();
+        let key = hbb_common::sodiumoxide::crypto::secretbox::gen_key();
         let (our_pk, our_sk) = box_::gen_keypair();
         let sealed = box_::seal(
             &key.0,

@@ -837,6 +837,7 @@ impl LimiterInner {
 #[cfg(test)]
 mod limiter_tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn the_burst_is_allowed_then_the_source_is_throttled() {

@@ -58,8 +58,11 @@ const DEFAULT_TEST_NAT_GLOBAL_RATE: u32 = 2_000;
 /// PunchHoleRequest carrying a WebRTC offer is a few KiB.
 const MAX_TCP_FRAME: usize = 64 * 1024;
 /// How long a new TCP connection may speak first before the key exchange is offered.
+///
+/// A client that wants the exchange stays silent and gets the offer promptly; one that speaks
+/// first (the controlled side's plaintext replies, a NAT test) must not be answered with an
+/// unexpected frame, which would turn its close into a reset.
 const KX_OFFER_DELAY_MIN: u64 = 500;
-const KX_OFFER_DELAY_MAX: u64 = 3_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
@@ -1341,6 +1344,9 @@ impl RendezvousServer {
     }
 
     #[inline]
+    /// Kept for the pre-existing TCP-punch flow: a request that arrived over TCP is answered over
+    /// the same connection, and UDP requests are refused by design (see `handle_udp`).
+    #[allow(dead_code)]
     async fn handle_udp_punch_hole_request(
         &mut self,
         addr: SocketAddr,
@@ -1685,7 +1691,10 @@ impl RendezvousServer {
             }
         } else {
             let mut codec = BytesCodec::new();
-            codec.set_max_packet_length(*MAX_MESSAGE);
+            // A client that has not completed the key exchange is unauthenticated, so its frames
+            // are held to a size a PunchHoleRequest with an SDP offer fits in, not to the whole
+            // configured maximum.
+            codec.set_max_packet_length((*MAX_MESSAGE).min(MAX_TCP_FRAME));
             let (a, mut b) = Framed::new(stream, codec).split();
             sink = Some(Sink::TcpStream(a, None));
             let mut ice_count = IceCount::default();
@@ -1769,6 +1778,10 @@ impl RendezvousServer {
         if sink.is_none() {
             self.tcp_punch.lock().await.remove(&try_into_v4(addr));
         }
+        // The controller's connection is gone either way, so nothing can reach its punch route any
+        // more. Dropping it here keeps the table from holding entries for connections that already
+        // ended, and stops their grants from being used by anyone else on that address.
+        self.routes.remove(addr);
         log::debug!("Tcp connection from {:?} closed", addr);
         Ok(())
     }
