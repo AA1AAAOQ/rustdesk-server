@@ -9,6 +9,12 @@ permissions:
 jobs:
   image:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, target: x86_64-unknown-linux-musl,  s6: x86_64,  platform: linux/amd64 }
+          - { arch: arm64, target: aarch64-unknown-linux-musl, s6: aarch64, platform: linux/arm64 }
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -22,42 +28,69 @@ jobs:
           override: true
           default: true
           profile: minimal
-          target: x86_64-unknown-linux-musl
+          target: ${{ matrix.target }}
 
       - name: Build hbbs/hbbr (musl)
         uses: actions-rs/cargo@v1
         with:
           command: build
-          args: --release --all-features --target=x86_64-unknown-linux-musl
+          args: --release --all-features --target=${{ matrix.target }}
           use-cross: true
 
       - name: Stage binaries
         run: |
-          chmod -v a+x target/x86_64-unknown-linux-musl/release/hbbs target/x86_64-unknown-linux-musl/release/hbbr
+          chmod -v a+x target/${{ matrix.target }}/release/hbbs target/${{ matrix.target }}/release/hbbr
           mkdir -p docker/rootfs/usr/bin docker-classic
-          cp target/x86_64-unknown-linux-musl/release/hbbs target/x86_64-unknown-linux-musl/release/hbbr docker/rootfs/usr/bin/
-          cp target/x86_64-unknown-linux-musl/release/hbbs target/x86_64-unknown-linux-musl/release/hbbr docker-classic/
+          cp target/${{ matrix.target }}/release/hbbs target/${{ matrix.target }}/release/hbbr docker/rootfs/usr/bin/
+          cp target/${{ matrix.target }}/release/hbbs target/${{ matrix.target }}/release/hbbr docker-classic/
 
-      - name: Build images
-        run: |
-          docker build ./docker --build-arg S6_ARCH=x86_64 -t rustdesk-server-s6:latest
-          docker build ./docker-classic -t rustdesk-server:latest
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
-      - name: Save images
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build s6 image
         run: |
-          docker save rustdesk-server-s6:latest | gzip > rustdesk-server-s6-linux-amd64.tar.gz
-          docker save rustdesk-server:latest | gzip > rustdesk-server-linux-amd64.tar.gz
+          docker buildx build --platform ${{ matrix.platform }} --build-arg S6_ARCH=${{ matrix.s6 }} \
+            --load -t rustdesk-server-s6:${{ matrix.arch }} ./docker
+
+      - name: Build classic image
+        run: |
+          docker buildx build --platform ${{ matrix.platform }} --load -t rustdesk-server:${{ matrix.arch }} ./docker-classic
+
+      - name: Save image tarballs
+        run: |
+          docker save rustdesk-server-s6:${{ matrix.arch }} | gzip > rustdesk-server-s6-${{ matrix.arch }}.tar.gz
+          docker save rustdesk-server:${{ matrix.arch }} | gzip > rustdesk-server-${{ matrix.arch }}.tar.gz
 
       - name: Upload image tarballs
         uses: actions/upload-artifact@v4
         with:
-          name: docker-images-linux-amd64
-          path: rustdesk-server-*-linux-amd64.tar.gz
+          name: docker-images-${{ matrix.arch }}
+          path: rustdesk-server-*-${{ matrix.arch }}.tar.gz
 
-      - name: Push to GHCR
+      - name: Push per-arch to GHCR
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.repository_owner }} --password-stdin
-          docker tag rustdesk-server-s6:latest ghcr.io/${{ github.repository_owner }}/rustdesk-server-s6:latest
-          docker tag rustdesk-server:latest ghcr.io/${{ github.repository_owner }}/rustdesk-server:latest
-          docker push ghcr.io/${{ github.repository_owner }}/rustdesk-server-s6:latest
-          docker push ghcr.io/${{ github.repository_owner }}/rustdesk-server:latest
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$OWNER" --password-stdin
+          docker tag rustdesk-server-s6:${{ matrix.arch }} ghcr.io/$OWNER/rustdesk-server-s6:${{ matrix.arch }}
+          docker tag rustdesk-server:${{ matrix.arch }} ghcr.io/$OWNER/rustdesk-server:${{ matrix.arch }}
+          docker push ghcr.io/$OWNER/rustdesk-server-s6:${{ matrix.arch }}
+          docker push ghcr.io/$OWNER/rustdesk-server:${{ matrix.arch }}
+
+  manifest:
+    needs: image
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Create multi-arch manifests
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$OWNER" --password-stdin
+          docker buildx imagetools create -t ghcr.io/$OWNER/rustdesk-server-s6:latest \
+            ghcr.io/$OWNER/rustdesk-server-s6:amd64 ghcr.io/$OWNER/rustdesk-server-s6:arm64
+          docker buildx imagetools create -t ghcr.io/$OWNER/rustdesk-server:latest \
+            ghcr.io/$OWNER/rustdesk-server:amd64 ghcr.io/$OWNER/rustdesk-server:arm64
