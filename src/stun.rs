@@ -5,11 +5,7 @@
 //! It is stateless: one request in, one response out, no session, and it is only started when
 //! `STUN_PORT` is set on the command line environment.
 
-use hbb_common::{
-    log, tokio,
-    tokio::net::UdpSocket,
-    ResultType,
-};
+use hbb_common::{log, tokio::net::UdpSocket, ResultType};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},

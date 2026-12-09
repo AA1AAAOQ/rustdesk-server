@@ -140,7 +140,7 @@ impl PunchRoutes {
                 route.refresh(peer_id, peer_ip, want, session_key, now);
                 return route.grant();
             }
-            if let Some(route) = inner.routes.remove(&ctl) {
+            if inner.routes.remove(&ctl).is_some() {
                 inner.release_ip(route_owner_ip(&ctl));
             }
         }
@@ -436,7 +436,8 @@ pub(crate) fn offer_session_key(offer: &str) -> Option<String> {
     let raw = hbb_common::sodiumoxide::base64::decode(
         rest,
         hbb_common::sodiumoxide::base64::Variant::Original,
-    )?;
+    )
+    .ok()?;
     let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     let sdp = value.get("sdp")?.as_str()?;
     let key = sdp_fingerprint(sdp)?;
