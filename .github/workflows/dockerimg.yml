@@ -1,0 +1,63 @@
+name: dockerimg
+on:
+  push:
+    branches: [dockerimg]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install toolchain
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: stable
+          override: true
+          default: true
+          profile: minimal
+          target: x86_64-unknown-linux-musl
+
+      - name: Build hbbs/hbbr (musl)
+        uses: actions-rs/cargo@v1
+        with:
+          command: build
+          args: --release --all-features --target=x86_64-unknown-linux-musl
+          use-cross: true
+
+      - name: Stage binaries
+        run: |
+          chmod -v a+x target/x86_64-unknown-linux-musl/release/hbbs target/x86_64-unknown-linux-musl/release/hbbr
+          mkdir -p docker/rootfs/usr/bin docker-classic
+          cp target/x86_64-unknown-linux-musl/release/hbbs target/x86_64-unknown-linux-musl/release/hbbr docker/rootfs/usr/bin/
+          cp target/x86_64-unknown-linux-musl/release/hbbs target/x86_64-unknown-linux-musl/release/hbbr docker-classic/
+
+      - name: Build images
+        run: |
+          docker build ./docker --build-arg S6_ARCH=x86_64 -t rustdesk-server-s6:latest
+          docker build ./docker-classic -t rustdesk-server:latest
+
+      - name: Save images
+        run: |
+          docker save rustdesk-server-s6:latest | gzip > rustdesk-server-s6-linux-amd64.tar.gz
+          docker save rustdesk-server:latest | gzip > rustdesk-server-linux-amd64.tar.gz
+
+      - name: Upload image tarballs
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-images-linux-amd64
+          path: rustdesk-server-*-linux-amd64.tar.gz
+
+      - name: Push to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.repository_owner }} --password-stdin
+          docker tag rustdesk-server-s6:latest ghcr.io/${{ github.repository_owner }}/rustdesk-server-s6:latest
+          docker tag rustdesk-server:latest ghcr.io/${{ github.repository_owner }}/rustdesk-server:latest
+          docker push ghcr.io/${{ github.repository_owner }}/rustdesk-server-s6:latest
+          docker push ghcr.io/${{ github.repository_owner }}/rustdesk-server:latest
