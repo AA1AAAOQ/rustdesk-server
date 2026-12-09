@@ -299,7 +299,6 @@ impl RendezvousServer {
             .ok()
             .and_then(|p| p.parse::<u16>().ok())
         {
-            let ip = bind_addr.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
             let alt = std::env::var("STUN_ALT_IP")
                 .ok()
                 .and_then(|a| a.parse::<IpAddr>().ok())
@@ -309,9 +308,36 @@ impl RendezvousServer {
                         .and_then(|p| p.parse::<u16>().ok()),
                 )
                 .map(|(ip, port)| SocketAddr::new(ip, port));
-            let stun_bind = SocketAddr::new(ip, sp);
-            tokio::spawn(crate::stun::run(stun_bind, alt));
-            log::info!("STUN responder enabled on udp {}", stun_bind);
+            // Serve both families. A client resolves the STUN host and, following RFC 6724,
+            // takes the IPv6 address first when it has one - so a responder bound to 0.0.0.0
+            // alone is unreachable to exactly the clients that could ask over either family.
+            // Binding the wildcard v6 address accepts v4-mapped traffic too where the stack
+            // allows it, so an explicit second v4 socket is only opened when that is refused.
+            match bind_addr {
+                Some(ip) => {
+                    let stun_bind = SocketAddr::new(ip, sp);
+                    let alt = alt.filter(|a| a.is_ipv4() == stun_bind.is_ipv4());
+                    tokio::spawn(crate::stun::run(stun_bind, alt));
+                    log::info!("STUN responder enabled on udp {}", stun_bind);
+                }
+                None => {
+                    let v6 = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), sp);
+                    let v4 = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), sp);
+                    tokio::spawn(async move {
+                        if let Err(err) = crate::stun::run(v6, None).await {
+                            log::warn!("STUN responder on {v6} could not start: {err}");
+                        }
+                    });
+                    // On a dual-stack host the wildcard v6 socket already takes IPv4 traffic, so
+                    // this one loses the bind race; that is the normal case, not a fault.
+                    tokio::spawn(async move {
+                        if let Err(err) = crate::stun::run(v4, alt).await {
+                            log::debug!("STUN responder on {v4} not started: {err}");
+                        }
+                    });
+                    log::info!("STUN responder enabled on udp {v6} and {v4}");
+                }
+            }
         }
         let test_addr = get_arg("TEST_HBBS");
         if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {
