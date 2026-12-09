@@ -1,0 +1,79 @@
+version: '3'
+
+# Self-hosted RustDesk server with the direct transports the 1.5 client can use:
+# WebRTC signalling, UDP hole punching, IPv6, and a built-in STUN responder.
+#
+# The image is the fork's s6 image, built by .github/workflows/dockerimg.yml. The two
+# rendezvous settings a client needs are the key and the rendezvous server; everything the
+# transports need is server side and needs no change to the client.
+#
+# Required before `docker compose up`:
+#   1. Replace RELAY with the public address of this host.
+#   2. Put the key pair in ./data (id_ed25519 / id_ed25519.pub), or let hbbs generate it and
+#      read the public key from ./data/id_ed25519.pub afterwards.
+#   3. Open, for both TCP and UDP where listed:
+#        21115/tcp  NAT type test
+#        21116/tcp  rendezvous         21116/udp  registration + hole punching
+#        21117/tcp  relay
+#        21118/tcp  WebSocket rendezvous (web client only)
+#        21119/tcp  WebSocket relay      (web client only)
+#        3478/udp   built-in STUN
+#        3479/udp   STUN alternate (CHANGE-REQUEST), only if STUN_ALT_PORT is set
+#
+# UDP punching and WebRTC are both switched off by default in the *client* when it talks to a
+# self-hosted server, so the generated client must set, through RustDesk's override settings:
+#     enable-udp-punch = Y
+#     enable-webrtc    = Y
+#     enable-ipv6-punch = Y   (only useful when both peers have public IPv6)
+#     ice-servers = stun:<this host>:3478      (drops the public default STUN servers)
+#
+#            NOTE: WebRTC needs an encrypted rendezvous connection. hbbs offers the key
+#            exchange only when its key is a real private key, so run with a key pair
+#            (id_ed25519 present) rather than an empty KEY.
+
+services:
+  hbbs:
+    container_name: hbbs
+    image: ghcr.io/aa1aaaoq/rustdesk-server-s6:latest
+    restart: unless-stopped
+    environment:
+      # The public address clients reach the relay at.
+      - RELAY=rustdesk.example.com:21117
+      # Built-in STUN responder. Leave unset to keep it off.
+      - STUN_PORT=3478
+      # Optional second address for CHANGE-REQUEST, which is what lets a client tell a
+      # port-restricted cone from an address-restricted one. Both must be set to take effect.
+      #- STUN_ALT_IP=203.0.113.10
+      #- STUN_ALT_PORT=3479
+      - RUST_LOG=info
+    ports:
+      - 21115:21115
+      - 21116:21116
+      - 21116:21116/udp
+      - 21118:21118
+      - 3478:3478/udp
+      #- 3479:3479/udp
+    volumes:
+      - ./data:/data
+    networks:
+      - rustdesk-net
+    depends_on:
+      - hbbr
+
+  hbbr:
+    container_name: hbbr
+    image: ghcr.io/aa1aaaoq/rustdesk-server-s6:latest
+    restart: unless-stopped
+    environment:
+      - RUST_LOG=info
+    ports:
+      - 21117:21117
+      - 21119:21119
+    volumes:
+      - ./data:/data
+    networks:
+      - rustdesk-net
+
+networks:
+  rustdesk-net:
+    external: false
