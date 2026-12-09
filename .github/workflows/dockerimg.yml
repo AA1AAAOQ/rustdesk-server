@@ -39,10 +39,11 @@ jobs:
 
       - name: Stage binaries
         run: |
-          chmod -v a+x target/${{ matrix.target }}/release/hbbs target/${{ matrix.target }}/release/hbbr
+          B=target/${{ matrix.target }}/release
+          chmod -v a+x $B/hbbs $B/hbbr $B/rustdesk-utils
           mkdir -p docker/rootfs/usr/bin docker-classic
-          cp target/${{ matrix.target }}/release/hbbs target/${{ matrix.target }}/release/hbbr docker/rootfs/usr/bin/
-          cp target/${{ matrix.target }}/release/hbbs target/${{ matrix.target }}/release/hbbr docker-classic/
+          cp $B/hbbs $B/hbbr $B/rustdesk-utils docker/rootfs/usr/bin/
+          cp $B/hbbs $B/hbbr docker-classic/
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
