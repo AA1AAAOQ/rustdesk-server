@@ -24,6 +24,196 @@ const ATTR_OTHER_ADDRESS: u16 = 0x802c;
 const HEADER_LEN: usize = 20;
 const CHANGE_IP: u32 = 0x04;
 const CHANGE_PORT: u32 = 0x02;
+const ATTR_USERNAME: u16 = 0x0006;
+const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
+/// MESSAGE-INTEGRITY is always 20 bytes: RFC 5389 section 15.4 pins it to HMAC-SHA1.
+const INTEGRITY_LEN: usize = 20;
+/// Domain separator for the credentials derived from the licence key. Must match
+/// `hbb_common::webrtc::STUN_CREDENTIALS_DOMAIN`; the client derives both values with it.
+const STUN_CREDENTIALS_DOMAIN: &[u8] = b"rdstun-v1";
+/// What this responder requires of a request before it answers.
+///
+/// RFC 5389 section 10.1.2 short-term credentials: the request carries a USERNAME and a
+/// MESSAGE-INTEGRITY computed with a key both sides hold. Checking them is what stops the
+/// responder from being a free public mapping service.
+pub(crate) struct Auth {
+    /// The MESSAGE-INTEGRITY key, derived from the server's licence key.
+    key: Vec<u8>,
+}
+
+impl Auth {
+    /// Builds the authenticator from this process's configured key, or `None` when the
+    /// responder should keep answering unauthenticated requests.
+    ///
+    /// The variable is the same `key` the rendezvous server authenticates clients with, so the
+    /// two never disagree about which deployment this is. `STUN_AUTH=N` turns it off, which is
+    /// the escape hatch for a deployment whose clients predate the signed request.
+    pub(crate) fn from_env() -> Option<Self> {
+        if matches!(
+            crate::common::get_arg("STUN_AUTH")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "n" | "no" | "0" | "false" | "off"
+        ) {
+            return None;
+        }
+        Self::from_licence(&crate::common::get_arg_or("key", "-".to_owned()))
+    }
+
+    /// Derives the key from `licence`, matching `WebRTCStream::stun_credentials` in `hbb_common`.
+    ///
+    /// Both sides hash with BLAKE2b through `sodiumoxide`, the same domain separator and the same
+    /// label, so the two derivations cannot drift apart without both changing. A `-` or `_` key
+    /// names key files rather than a usable key, and an empty one disables validation; neither
+    /// yields credentials, so those deployments stay unauthenticated.
+    pub(crate) fn from_licence(licence: &str) -> Option<Self> {
+        let licence = licence.trim();
+        if licence.is_empty() || licence == "-" || licence == "_" {
+            return None;
+        }
+        let mut state =
+            hbb_common::sodiumoxide::crypto::generichash::State::new(Some(32), None).ok()?;
+        state.update(STUN_CREDENTIALS_DOMAIN).ok()?;
+        state.update(b"integrity-key").ok()?;
+        state.update(licence.as_bytes()).ok()?;
+        Some(Self {
+            key: state.finalize().ok()?.as_ref().to_vec(),
+        })
+    }
+
+    /// True when the request carries a USERNAME and a MESSAGE-INTEGRITY that verifies.
+    ///
+    /// The HMAC input is the message with its header length already extended over the
+    /// MESSAGE-INTEGRITY attribute, up to but excluding that attribute (RFC 5389 section 15.4).
+    /// Getting that length field wrong is the usual reason a genuine request fails here.
+    fn verify(&self, req: &[u8], body_len: usize) -> bool {
+        let body_end = HEADER_LEN + body_len;
+        let mut i = HEADER_LEN;
+        let mut has_username = false;
+        while i + 4 <= body_end {
+            let typ = be16(req, i);
+            let len = be16(req, i + 2) as usize;
+            let val = i + 4;
+            if val + len > body_end {
+                return false;
+            }
+            match typ {
+                ATTR_USERNAME => has_username = true,
+                ATTR_MESSAGE_INTEGRITY => {
+                    // Only a request that named itself can be authenticated, and anything after
+                    // this attribute would be unverified, so it has to end the covered span.
+                    if !has_username || len != INTEGRITY_LEN {
+                        return false;
+                    }
+                    let mut signed = req[..i].to_vec();
+                    let total = (i - HEADER_LEN) as u16 + (len + 4) as u16;
+                    signed[2..4].copy_from_slice(&total.to_be_bytes());
+                    let expected = hmac_sha1(&self.key, &signed);
+                    return constant_time_eq(&expected, &req[val..val + len]);
+                }
+                _ => {}
+            }
+            i = val + ((len + 3) & !3);
+        }
+        false
+    }
+}
+
+/// HMAC-SHA1, as RFC 5389 section 15.4 specifies for MESSAGE-INTEGRITY.
+///
+/// Written out rather than pulled in: `sha1` is only a transitive dependency here (through the
+/// WebRTC crates the server does not otherwise use), and one attribute does not justify making it
+/// direct. The construction is the textbook one from RFC 2104.
+fn hmac_sha1(key: &[u8], message: &[u8]) -> Vec<u8> {
+    const BLOCK: usize = 64;
+    let mut k = if key.len() > BLOCK {
+        sha1(key).to_vec()
+    } else {
+        key.to_vec()
+    };
+    k.resize(BLOCK, 0);
+    let mut inner = Vec::with_capacity(BLOCK + message.len());
+    inner.extend(k.iter().map(|b| b ^ 0x36));
+    inner.extend_from_slice(message);
+    let inner = sha1(&inner);
+    let mut outer = Vec::with_capacity(BLOCK + inner.len());
+    outer.extend(k.iter().map(|b| b ^ 0x5c));
+    outer.extend_from_slice(&inner);
+    sha1(&outer).to_vec()
+}
+
+/// SHA-1 of `data`, per FIPS 180-4.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Compares two tags without leaking where they first differ.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// port-restricted-cone test sends a handful of requests in a row.
 /// Answers per source and per second, with a burst for a client that probes several times: a
 /// port-restricted-cone test sends a handful of requests in a row.
 const STUN_BURST: f64 = 60.0;
@@ -110,6 +300,7 @@ fn binding_response(
     src: SocketAddr,
     origin: SocketAddr,
     other: Option<SocketAddr>,
+    auth: Option<&Auth>,
 ) -> Option<(Vec<u8>, bool)> {
     if req.len() < HEADER_LEN || be16(req, 0) != BINDING_REQUEST {
         return None;
@@ -120,6 +311,13 @@ fn binding_response(
     }
     if u32::from_be_bytes([req[4], req[5], req[6], req[7]]) != MAGIC_COOKIE {
         return None;
+    }
+    // An authenticated responder answers nothing it cannot verify, so an unauthenticated probe
+    // learns nothing at all - not even that a STUN server is here.
+    if let Some(auth) = auth {
+        if !auth.verify(req, len) {
+            return None;
+        }
     }
     let mut tid = [0u8; 12];
     tid.copy_from_slice(&req[8..20]);
@@ -243,6 +441,12 @@ pub async fn run(bind: SocketAddr, alt: Option<SocketAddr>) -> ResultType<()> {
         },
         None => None,
     };
+    let auth = Auth::from_env();
+    if auth.is_some() {
+        log::info!("STUN requests must carry a valid MESSAGE-INTEGRITY");
+    } else {
+        log::warn!("STUN requests are answered without authentication");
+    }
     let limiter = RateLimiter::new(STUN_BURST, STUN_RATE, STUN_GLOBAL_RATE);
     log::info!("STUN responder listening on {bind}");
     let mut buf = [0u8; 1500];
@@ -259,7 +463,9 @@ pub async fn run(bind: SocketAddr, alt: Option<SocketAddr>) -> ResultType<()> {
         }
         let origin = socket.local_addr().unwrap_or(bind);
         let other = alt_socket.as_ref().and_then(|s| s.local_addr().ok());
-        if let Some((resp, use_alt)) = binding_response(&buf[..n], src, origin, other) {
+        if let Some((resp, use_alt)) =
+            binding_response(&buf[..n], src, origin, other, auth.as_ref())
+        {
             let s = if use_alt {
                 alt_socket.as_ref()
             } else {
@@ -327,7 +533,7 @@ mod tests {
         let req = request(tid, &[]);
         let src = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 54321));
         let origin = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 1), 3478));
-        let (resp, change_port) = binding_response(&req, src, origin, None).expect("response");
+        let (resp, change_port) = binding_response(&req, src, origin, None, None).expect("response");
         assert!(!change_port);
         assert_eq!(decode_xor_mapped(&resp), Some(src));
     }
@@ -338,7 +544,7 @@ mod tests {
         let req = request(tid, &[]);
         let src = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 4242);
         let origin = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3478);
-        let (resp, _) = binding_response(&req, src, origin, None).expect("response");
+        let (resp, _) = binding_response(&req, src, origin, None, None).expect("response");
         assert_eq!(decode_xor_mapped(&resp), Some(src));
     }
 
@@ -351,7 +557,7 @@ mod tests {
         let src = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 1234));
         let origin = SocketAddr::from((Ipv4Addr::LOCALHOST, 3478));
         let other = SocketAddr::from((Ipv4Addr::LOCALHOST, 3479));
-        let (_resp, change_port) = binding_response(&req, src, origin, Some(other)).expect("response");
+        let (_resp, change_port) = binding_response(&req, src, origin, Some(other), None).expect("response");
         assert!(change_port);
     }
 
@@ -361,10 +567,98 @@ mod tests {
         let src = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
         let mut req = request(tid, &[]);
         req[1] = 0x02; // not a Binding request type
-        assert!(binding_response(&req, src, src, None).is_none());
+        assert!(binding_response(&req, src, src, None, None).is_none());
         let mut req = request(tid, &[]);
         req[4] ^= 0xff; // corrupt the magic cookie
-        assert!(binding_response(&req, src, src, None).is_none());
+        assert!(binding_response(&req, src, src, None, None).is_none());
+    }
+
+    #[test]
+    fn hmac_sha1_matches_the_rfc_2202_vectors() {
+        // RFC 2202 test case 1 and 2, which pin the construction independently of our own code.
+        assert_eq!(
+            hmac_sha1(&[0x0b; 20], b"Hi There").to_vec(),
+            vec![
+                0xb6, 0x17, 0x31, 0x86, 0x55, 0x05, 0x72, 0x64, 0xe2, 0x8b, 0xc0, 0xb6, 0xfb,
+                0x37, 0x8c, 0x8e, 0xf1, 0x46, 0xbe, 0x00
+            ]
+        );
+        assert_eq!(
+            hmac_sha1(b"Jefe", b"what do ya want for nothing?").to_vec(),
+            vec![
+                0xef, 0xfc, 0xdf, 0x6a, 0xe5, 0xeb, 0x2f, 0xa2, 0xd2, 0x74, 0x16, 0xd5, 0xf1,
+                0x84, 0xdf, 0x9c, 0x25, 0x9a, 0x7c, 0x79
+            ]
+        );
+    }
+
+    /// Builds the signed request the client sends, the way `stun_request_with` does.
+    fn signed_request(tid: [u8; 12], username: &str, key: &[u8]) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        push_attr(&mut attrs, ATTR_USERNAME, username.as_bytes());
+        // The HMAC covers the header with the length extended over the integrity TLV.
+        let mut header = Vec::new();
+        header.extend_from_slice(&BINDING_REQUEST.to_be_bytes());
+        header.extend_from_slice(&((attrs.len() + INTEGRITY_LEN + 4) as u16).to_be_bytes());
+        header.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        header.extend_from_slice(&tid);
+        header.extend_from_slice(&attrs);
+        let mac = hmac_sha1(key, &header);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&BINDING_REQUEST.to_be_bytes());
+        out.extend_from_slice(&((attrs.len() + INTEGRITY_LEN + 4) as u16).to_be_bytes());
+        out.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        out.extend_from_slice(&tid);
+        out.extend_from_slice(&attrs);
+        push_attr(&mut out, ATTR_MESSAGE_INTEGRITY, &mac);
+        out
+    }
+
+    #[test]
+    fn an_authenticated_responder_answers_only_a_signed_request() {
+        let auth = Auth::from_licence("kzB2nZZh0wiHZ1bLIIu6E6ieACdynYO58+JQiCkzlOQ=")
+            .expect("credentials from a real licence key");
+        let src = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 54321));
+        let origin = SocketAddr::from((Ipv4Addr::LOCALHOST, 3478));
+
+        let signed = signed_request([7u8; 12], "abc", &auth.key);
+        assert!(binding_response(&signed, src, origin, None, Some(&auth)).is_some());
+
+        // The plain request a public client sends carries no integrity at all.
+        let plain = request([7u8; 12], &[]);
+        assert!(binding_response(&plain, src, origin, None, Some(&auth)).is_none());
+
+        // A request signed with a different key must not pass.
+        let wrong = signed_request([7u8; 12], "abc", b"another-key");
+        assert!(binding_response(&wrong, src, origin, None, Some(&auth)).is_none());
+    }
+
+    #[test]
+    fn a_tampered_request_fails_verification() {
+        let auth = Auth::from_licence("some-licence-key").expect("credentials");
+        let src = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 54321));
+        let mut signed = signed_request([9u8; 12], "abc", &auth.key);
+        // Flip a byte inside the covered span: the tag no longer matches.
+        signed[22] ^= 0x01;
+        assert!(binding_response(&signed, src, src, None, Some(&auth)).is_none());
+    }
+
+    #[test]
+    fn a_responder_without_credentials_still_answers_plain_requests() {
+        let src = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 54321));
+        let plain = request([1u8; 12], &[]);
+        assert!(binding_response(&plain, src, src, None, None).is_some());
+    }
+
+    #[test]
+    fn a_key_naming_files_yields_no_credentials() {
+        // `-` and `_` tell hbbs to load or generate key files, and an empty key disables
+        // validation: none of them is a value both sides could derive the same key from.
+        assert!(Auth::from_licence("-").is_none());
+        assert!(Auth::from_licence("_").is_none());
+        assert!(Auth::from_licence("").is_none());
+        assert!(Auth::from_licence("a-real-key").is_some());
     }
 
     #[test]
