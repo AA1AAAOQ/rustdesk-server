@@ -11,8 +11,10 @@ use hbb_common::{
     ResultType,
 };
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Instant,
 };
 
 const MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -26,6 +28,14 @@ const ATTR_OTHER_ADDRESS: u16 = 0x802c;
 const HEADER_LEN: usize = 20;
 const CHANGE_IP: u32 = 0x04;
 const CHANGE_PORT: u32 = 0x02;
+/// Answers per source and per second, with a burst for a client that probes several times: a
+/// port-restricted-cone test sends a handful of requests in a row.
+const STUN_BURST: f64 = 60.0;
+const STUN_RATE: f64 = 30.0;
+/// Answers per second across every source.
+const STUN_GLOBAL_RATE: u32 = 4_000;
+/// How many sources the limiter tracks before it refuses new ones.
+const STUN_SOURCES: usize = 65_536;
 
 fn be16(b: &[u8], i: usize) -> u16 {
     u16::from_be_bytes([b[i], b[i + 1]])
@@ -141,8 +151,90 @@ fn binding_response(
     Some((out, change_port))
 }
 
+/// A per-source token bucket, plus a total cap. A candidate source that is over budget is simply
+/// not answered, which is what keeps a STUN responder off a reflector's list.
+struct RateLimiter {
+    inner: std::sync::Mutex<LimiterInner>,
+    burst: f64,
+    rate: f64,
+    global_rate: u32,
+}
+
+struct LimiterInner {
+    sources: HashMap<IpAddr, Bucket>,
+    global: Bucket,
+}
+
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+impl RateLimiter {
+    fn new(burst: f64, rate: f64, global_rate: u32) -> Self {
+        let now = Instant::now();
+        Self {
+            inner: std::sync::Mutex::new(LimiterInner {
+                sources: HashMap::new(),
+                global: Bucket {
+                    tokens: (global_rate as f64) * 2.0,
+                    at: now,
+                },
+            }),
+            burst,
+            rate,
+            global_rate,
+        }
+    }
+
+    fn allow(&self, src: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let global_rate = self.global_rate as f64;
+        if !refill(&mut inner.global, now, global_rate, global_rate * 2.0) {
+            return false;
+        }
+        if let Some(bucket) = inner.sources.get_mut(&src) {
+            return refill(bucket, now, self.rate, self.burst);
+        }
+        if inner.sources.len() >= STUN_SOURCES {
+            inner.sources.retain(|_, b| b.tokens < 1.0);
+            if inner.sources.len() >= STUN_SOURCES {
+                return false;
+            }
+        }
+        inner.sources.insert(
+            src,
+            Bucket {
+                tokens: self.burst - 1.0,
+                at: now,
+            },
+        );
+        true
+    }
+}
+
+fn refill(bucket: &mut Bucket, now: Instant, rate: f64, burst: f64) -> bool {
+    let elapsed = now.duration_since(bucket.at).as_secs_f64();
+    bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
+    bucket.at = now;
+    if bucket.tokens >= 1.0 {
+        bucket.tokens -= 1.0;
+        true
+    } else {
+        false
+    }
+}
+
 /// Serves Binding requests until the task is dropped. `alt` is the second socket used to answer
 /// CHANGE-REQUEST (change of port), and is advertised as OTHER-ADDRESS.
+///
+/// A Binding request is answered to an address taken from a packet, so it is rate-limited per
+/// source: without that, a STUN responder on a public IP is a reflector for anyone who can spoof
+/// a source address.
 pub async fn run(bind: SocketAddr, alt: Option<SocketAddr>) -> ResultType<()> {
     let socket = Arc::new(UdpSocket::bind(bind).await?);
     let alt_socket = match alt {
@@ -155,6 +247,7 @@ pub async fn run(bind: SocketAddr, alt: Option<SocketAddr>) -> ResultType<()> {
         },
         None => None,
     };
+    let limiter = RateLimiter::new(STUN_BURST, STUN_RATE, STUN_GLOBAL_RATE);
     log::info!("STUN responder listening on {bind}");
     let mut buf = [0u8; 1500];
     loop {
@@ -165,6 +258,9 @@ pub async fn run(bind: SocketAddr, alt: Option<SocketAddr>) -> ResultType<()> {
                 continue;
             }
         };
+        if !limiter.allow(src.ip()) {
+            continue;
+        }
         let origin = socket.local_addr().unwrap_or(bind);
         let other = alt_socket.as_ref().and_then(|s| s.local_addr().ok());
         if let Some((resp, use_alt)) = binding_response(&buf[..n], src, origin, other) {
@@ -273,5 +369,30 @@ mod tests {
         let mut req = request(tid, &[]);
         req[4] ^= 0xff; // corrupt the magic cookie
         assert!(binding_response(&req, src, src, None).is_none());
+    }
+
+    #[test]
+    fn a_source_gets_its_burst_then_is_throttled() {
+        let limiter = RateLimiter::new(STUN_BURST, STUN_RATE, STUN_GLOBAL_RATE);
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let mut allowed = 0;
+        for _ in 0..200 {
+            if limiter.allow(ip) {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, STUN_BURST as usize);
+    }
+
+    #[test]
+    fn separate_sources_have_separate_budgets() {
+        let limiter = RateLimiter::new(STUN_BURST, STUN_RATE, STUN_GLOBAL_RATE);
+        let a = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        for _ in 0..(STUN_BURST as usize) {
+            assert!(limiter.allow(a));
+        }
+        assert!(!limiter.allow(a));
+        assert!(limiter.allow(b));
     }
 }
