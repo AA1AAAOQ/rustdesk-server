@@ -854,7 +854,10 @@ mod limiter_tests {
 
     #[test]
     fn sources_have_separate_budgets() {
-        let limiter = RateLimiter::test_nat(2000);
+        // No global cap here: this test is about the per-source buckets, and a global bucket
+        // shared by both sources would make the second assertion depend on how much the first
+        // one had already spent. The global cap has its own test below.
+        let limiter = RateLimiter::new(60.0, 30.0, None);
         let a = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
         let b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
         for _ in 0..60 {
@@ -862,5 +865,19 @@ mod limiter_tests {
         }
         assert!(!limiter.allow(a));
         assert!(limiter.allow(b));
+    }
+
+    #[test]
+    fn the_global_cap_bounds_every_source_together() {
+        // A total of 10/s with a burst of 20: many distinct sources together cannot exceed it.
+        let limiter = RateLimiter::test_nat(10);
+        let mut allowed = 0;
+        for i in 0..200u32 {
+            let ip = IpAddr::V4(Ipv4Addr::from(i.to_be_bytes()));
+            if limiter.allow(ip) {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, 20);
     }
 }
