@@ -117,6 +117,21 @@ use once_cell::sync::Lazy;
 use tokio::sync::Mutex as TokioMutex; // differentiate if needed
 #[derive(Clone)]
 struct PunchReqEntry { tm: Instant, from_ip: String, to_ip: String, to_id: String }
+
+/// Bound the punch candidates the server will relay to the other side: at most
+/// MAX_PUNCH_CANDIDATES addresses and 4 KB in total. The sender orders public candidates first,
+/// so truncation keeps the useful ones.
+fn limit_punch_candidates(mut candidates: Vec<Bytes>) -> Vec<Bytes> {
+    const MAX_PUNCH_CANDIDATES: usize = 128;
+    const MAX_CANDIDATE_BYTES: usize = 4096;
+    let mut total = 0usize;
+    candidates.retain(|c| {
+        total += c.len();
+        total <= MAX_CANDIDATE_BYTES
+    });
+    candidates.truncate(MAX_PUNCH_CANDIDATES);
+    candidates
+}
 static PUNCH_REQS: Lazy<TokioMutex<VecDeque<PunchReqEntry>>> = Lazy::new(|| TokioMutex::new(VecDeque::new()));
 const PUNCH_REQ_DEDUPE_SEC: u64 = 60;
 static PUNCH_REQ_MAX: Lazy<usize> =
@@ -236,6 +251,26 @@ impl RendezvousServer {
         );
         log::info!("Listening on websocket {}", listener3.local_addr()?);
         log::info!("MAX_MESSAGE_KB={}", *MAX_MESSAGE >> 10);
+        // Optional built-in STUN responder; off unless STUN_PORT is set so existing deployments
+        // are unaffected.
+        if let Some(sp) = std::env::var("STUN_PORT")
+            .ok()
+            .and_then(|p| p.parse::<u16>().ok())
+        {
+            let ip = bind_addr.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+            let alt = std::env::var("STUN_ALT_IP")
+                .ok()
+                .and_then(|a| a.parse::<IpAddr>().ok())
+                .zip(
+                    std::env::var("STUN_ALT_PORT")
+                        .ok()
+                        .and_then(|p| p.parse::<u16>().ok()),
+                )
+                .map(|(ip, port)| SocketAddr::new(ip, port));
+            let stun_bind = SocketAddr::new(ip, sp);
+            tokio::spawn(crate::stun::run(stun_bind, alt));
+            log::info!("STUN responder enabled on udp {}", stun_bind);
+        }
         let test_addr = get_arg("TEST_HBBS");
         if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {
             ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);
@@ -647,6 +682,7 @@ impl RendezvousServer {
                     let mut msg_out = RendezvousMessage::new();
                     let mut res = TestNatResponse {
                         port: addr.port() as _,
+                        socket_addr: AddrMangle::encode(addr).into(),
                         ..Default::default()
                     };
                     if self.inner.serial > tar.serial {
@@ -737,6 +773,12 @@ impl RendezvousServer {
             socket_addr: AddrMangle::encode(addr).into(),
             pk: self.get_pk(&phs.version, phs.id).await,
             relay_server: phs.relay_server.clone(),
+            upnp_port: phs.upnp_port,
+            socket_addr_v6: phs.socket_addr_v6,
+            webrtc_sdp_answer: phs.webrtc_sdp_answer,
+            nat_type_detail: phs.nat_type_detail,
+            candidates: limit_punch_candidates(phs.candidates),
+            punch_nonce: phs.punch_nonce,
             ..Default::default()
         };
         if let Ok(t) = phs.nat_type.enum_value() {
@@ -771,6 +813,7 @@ impl RendezvousServer {
             socket_addr: la.local_addr.clone(),
             pk: self.get_pk(&la.version, la.id).await,
             relay_server: la.relay_server,
+            socket_addr_v6: la.socket_addr_v6,
             ..Default::default()
         };
         p.set_is_local(true);
@@ -791,7 +834,6 @@ impl RendezvousServer {
         key: &str,
         ws: bool,
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
-        let mut ph = ph;
         if !key.is_empty() && ph.licence_key != key {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
             let mut msg_out = RendezvousMessage::new();
@@ -838,7 +880,10 @@ impl RendezvousServer {
                     // https://github.com/rustdesk/rustdesk-server/issues/24
                     relay_server = self.inner.local_ip.clone()
                 }
-                ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
+                // A LAN/WAN mix used to be forced to SYMMETRIC here, which every client read as
+                // "relay only". Leave the classification the peer reported; the client still
+                // races relay against its punches, so a mixed pair that cannot punch falls back
+                // as before while one that can keeps its direct path.
             }
             let same_intranet: bool = !ws
                 && (peer_is_lan && is_lan || {
@@ -872,6 +917,14 @@ impl RendezvousServer {
                     socket_addr,
                     nat_type: ph.nat_type,
                     relay_server,
+                    udp_port: ph.udp_port,
+                    force_relay: ph.force_relay,
+                    upnp_port: ph.upnp_port,
+                    socket_addr_v6: ph.socket_addr_v6,
+                    webrtc_sdp_offer: ph.webrtc_sdp_offer,
+                    nat_type_detail: ph.nat_type_detail,
+                    candidates: limit_punch_candidates(ph.candidates),
+                    punch_nonce: ph.punch_nonce,
                     ..Default::default()
                 });
             }
@@ -1229,6 +1282,7 @@ impl RendezvousServer {
                             let mut msg_out = RendezvousMessage::new();
                             msg_out.set_test_nat_response(TestNatResponse {
                                 port: addr.port() as _,
+                                socket_addr: AddrMangle::encode(addr).into(),
                                 ..Default::default()
                             });
                             stream.send(&msg_out).await.ok();
@@ -1332,7 +1386,7 @@ impl RendezvousServer {
                 Some(peer) => {
                     let pk = peer.read().await.pk.clone();
                     sign::sign(
-                        &hbb_common::message_proto::IdPk {
+                        &hbb_common::rendezvous_proto::IdPk {
                             id,
                             pk,
                             ..Default::default()
