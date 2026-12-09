@@ -87,11 +87,13 @@ mod tests {
         server_pk: &sign::PublicKey,
         picked: u32,
     ) -> ResultType<(KeyExchange, hbb_common::sodiumoxide::crypto::secretbox::Key, [u8; box_::PUBLICKEYBYTES])> {
-        let their_pk = sign::verify(&ex.keys[0], server_pk)?;
+        let their_pk = sign::verify(&ex.keys[0], server_pk)
+            .map_err(|_| hbb_common::anyhow::anyhow!("offer signature mismatch"))?;
         if their_pk.len() != box_::PUBLICKEYBYTES {
             bail!("wrong key length");
         }
-        let signed = sign::verify(&ex.signed_params, server_pk)?;
+        let signed = sign::verify(&ex.signed_params, server_pk)
+            .map_err(|_| hbb_common::anyhow::anyhow!("params signature mismatch"))?;
         let params =
             KxParams::parse_from_bytes(signed.strip_prefix(KX_PARAMS_DOMAIN).ok_or_else(|| {
                 hbb_common::anyhow::anyhow!("missing params domain")
