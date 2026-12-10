@@ -13,6 +13,30 @@ use std::{
     time::Instant,
 };
 
+
+/// Binds `addr` as an IPv6-only socket when it is a v6 address.
+///
+/// Linux defaults `net.ipv6.bindv6only` to 0, so a wildcard `[::]` socket also claims the v4
+/// port and the `0.0.0.0` bind that follows fails - yet inside a container that has no global
+/// IPv6 the dual-stack socket never receives the IPv4 datagrams the port mapping delivers, so
+/// the responder ends up serving neither family. Setting the option makes the two sockets
+/// independent, which is what the caller binds them for.
+fn bind_udp(addr: SocketAddr) -> ResultType<UdpSocket> {
+    let std_socket = if addr.is_ipv4() {
+        let socket = std::net::UdpSocket::bind(addr)?;
+        socket.set_nonblocking(true)?;
+        socket
+    } else {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_only_v6(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&addr.into())?;
+        std::net::UdpSocket::from(socket)
+    };
+    Ok(UdpSocket::from_std(std_socket)?)
+}
+
 const MAGIC_COOKIE: u32 = 0x2112_A442;
 const BINDING_REQUEST: u16 = 0x0001;
 const BINDING_SUCCESS: u16 = 0x0101;
@@ -437,9 +461,9 @@ pub async fn run(
     alt: Option<SocketAddr>,
     licence: String,
 ) -> ResultType<()> {
-    let socket = Arc::new(UdpSocket::bind(bind).await?);
+    let socket = Arc::new(bind_udp(bind)?);
     let alt_socket = match alt {
-        Some(a) => match UdpSocket::bind(a).await {
+        Some(a) => match bind_udp(a) {
             Ok(s) => Some(Arc::new(s)),
             Err(err) => {
                 log::warn!("STUN alternate socket bind {a} failed: {err}");
