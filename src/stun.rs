@@ -42,13 +42,17 @@ pub(crate) struct Auth {
 }
 
 impl Auth {
-    /// Builds the authenticator from this process's configured key, or `None` when the
-    /// responder should keep answering unauthenticated requests.
+    /// Builds the authenticator from the licence key this process resolved at start-up, or `None`
+    /// when the responder should keep answering unauthenticated requests.
     ///
-    /// The variable is the same `key` the rendezvous server authenticates clients with, so the
-    /// two never disagree about which deployment this is. `STUN_AUTH=N` turns it off, which is
-    /// the escape hatch for a deployment whose clients predate the signed request.
-    pub(crate) fn from_env() -> Option<Self> {
+    /// `key` must be the *resolved* key, not the raw `-k` argument: `-` and `_` name key files,
+    /// and `RendezvousServer::get_server_sk` turns them into the real public key first. Passing
+    /// the argument would leave every deployment that stores its key in a file - the s6 image
+    /// does, through `ENCRYPTED_ONLY=1` - silently unauthenticated.
+    ///
+    /// `STUN_AUTH=N` turns it off, which is the escape hatch for a deployment whose clients
+    /// predate the signed request.
+    pub(crate) fn from_licence_with_env(licence: &str) -> Option<Self> {
         if matches!(
             crate::common::get_arg("STUN_AUTH")
                 .trim()
@@ -58,18 +62,17 @@ impl Auth {
         ) {
             return None;
         }
-        Self::from_licence(&crate::common::get_arg_or("key", "-".to_owned()))
+        Self::from_licence(licence)
     }
 
     /// Derives the key from `licence`, matching `WebRTCStream::stun_credentials` in `hbb_common`.
     ///
     /// Both sides hash with BLAKE2b through `sodiumoxide`, the same domain separator and the same
-    /// label, so the two derivations cannot drift apart without both changing. A `-` or `_` key
-    /// names key files rather than a usable key, and an empty one disables validation; neither
-    /// yields credentials, so those deployments stay unauthenticated.
+    /// label, so the two derivations cannot drift apart without both changing. An empty key
+    /// disables validation, so it yields no credentials and the responder stays unauthenticated.
     pub(crate) fn from_licence(licence: &str) -> Option<Self> {
         let licence = licence.trim();
-        if licence.is_empty() || licence == "-" || licence == "_" {
+        if licence.is_empty() {
             return None;
         }
         let mut state =
@@ -429,7 +432,11 @@ fn refill(bucket: &mut Bucket, now: Instant, rate: f64, burst: f64) -> bool {
 /// A Binding request is answered to an address taken from a packet, so it is rate-limited per
 /// source: without that, a STUN responder on a public IP is a reflector for anyone who can spoof
 /// a source address.
-pub async fn run(bind: SocketAddr, alt: Option<SocketAddr>) -> ResultType<()> {
+pub async fn run(
+    bind: SocketAddr,
+    alt: Option<SocketAddr>,
+    licence: &str,
+) -> ResultType<()> {
     let socket = Arc::new(UdpSocket::bind(bind).await?);
     let alt_socket = match alt {
         Some(a) => match UdpSocket::bind(a).await {
@@ -441,7 +448,7 @@ pub async fn run(bind: SocketAddr, alt: Option<SocketAddr>) -> ResultType<()> {
         },
         None => None,
     };
-    let auth = Auth::from_env();
+    let auth = Auth::from_licence_with_env(licence);
     if auth.is_some() {
         log::info!("STUN requests must carry a valid MESSAGE-INTEGRITY");
     } else {

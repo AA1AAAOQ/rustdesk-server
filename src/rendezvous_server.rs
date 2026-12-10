@@ -317,21 +317,21 @@ impl RendezvousServer {
                 Some(ip) => {
                     let stun_bind = SocketAddr::new(ip, sp);
                     let alt = alt.filter(|a| a.is_ipv4() == stun_bind.is_ipv4());
-                    tokio::spawn(crate::stun::run(stun_bind, alt));
+                    tokio::spawn(crate::stun::run(stun_bind, alt, key.clone()));
                     log::info!("STUN responder enabled on udp {}", stun_bind);
                 }
                 None => {
                     let v6 = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), sp);
                     let v4 = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), sp);
                     tokio::spawn(async move {
-                        if let Err(err) = crate::stun::run(v6, None).await {
+                        if let Err(err) = crate::stun::run(v6, None, key.clone()).await {
                             log::warn!("STUN responder on {v6} could not start: {err}");
                         }
                     });
                     // On a dual-stack host the wildcard v6 socket already takes IPv4 traffic, so
                     // this one loses the bind race; that is the normal case, not a fault.
                     tokio::spawn(async move {
-                        if let Err(err) = crate::stun::run(v4, alt).await {
+                        if let Err(err) = crate::stun::run(v4, alt, key.clone()).await {
                             log::debug!("STUN responder on {v4} not started: {err}");
                         }
                     });
