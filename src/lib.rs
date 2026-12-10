@@ -6,4 +6,3 @@ mod key_exchange;
 mod peer;
 mod punch;
 mod version;
-pub mod stun;
