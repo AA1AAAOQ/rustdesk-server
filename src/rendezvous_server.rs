@@ -323,15 +323,19 @@ impl RendezvousServer {
                 None => {
                     let v6 = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), sp);
                     let v4 = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), sp);
+                    // Cloned before each closure: two `move` tasks cannot both take the same
+                    // `String`, and the rendezvous loop below still borrows it.
+                    let key_v6 = key.clone();
                     tokio::spawn(async move {
-                        if let Err(err) = crate::stun::run(v6, None, key.clone()).await {
+                        if let Err(err) = crate::stun::run(v6, None, key_v6).await {
                             log::warn!("STUN responder on {v6} could not start: {err}");
                         }
                     });
                     // On a dual-stack host the wildcard v6 socket already takes IPv4 traffic, so
                     // this one loses the bind race; that is the normal case, not a fault.
+                    let key_v4 = key.clone();
                     tokio::spawn(async move {
-                        if let Err(err) = crate::stun::run(v4, alt, key.clone()).await {
+                        if let Err(err) = crate::stun::run(v4, alt, key_v4).await {
                             log::debug!("STUN responder on {v4} not started: {err}");
                         }
                     });
