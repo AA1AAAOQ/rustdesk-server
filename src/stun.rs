@@ -659,13 +659,15 @@ mod tests {
     }
 
     #[test]
-    fn a_key_naming_files_yields_no_credentials() {
-        // `-` and `_` tell hbbs to load or generate key files, and an empty key disables
-        // validation: none of them is a value both sides could derive the same key from.
-        assert!(Auth::from_licence("-").is_none());
-        assert!(Auth::from_licence("_").is_none());
+    fn only_an_empty_key_yields_no_credentials() {
+        // `from_licence` is handed the *resolved* key: `get_server_sk` already turned a `-` or
+        // `_` argument into the real public key, so those markers cannot reach here and are not
+        // what disables authentication. An empty key - validation switched off - is.
         assert!(Auth::from_licence("").is_none());
+        assert!(Auth::from_licence("   ").is_none());
         assert!(Auth::from_licence("a-real-key").is_some());
+        // The resolved key is a base64 public key; its shape is irrelevant, only its presence is.
+        assert!(Auth::from_licence("kzB2nZZh0wiHZ1bLIIu6E6ieACdynYO58+JQiCkzlOQ=").is_some());
     }
 
     #[test]
