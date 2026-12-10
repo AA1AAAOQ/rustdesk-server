@@ -435,7 +435,7 @@ fn refill(bucket: &mut Bucket, now: Instant, rate: f64, burst: f64) -> bool {
 pub async fn run(
     bind: SocketAddr,
     alt: Option<SocketAddr>,
-    licence: &str,
+    licence: String,
 ) -> ResultType<()> {
     let socket = Arc::new(UdpSocket::bind(bind).await?);
     let alt_socket = match alt {
@@ -448,7 +448,7 @@ pub async fn run(
         },
         None => None,
     };
-    let auth = Auth::from_licence_with_env(licence);
+    let auth = Auth::from_licence_with_env(&licence);
     if auth.is_some() {
         log::info!("STUN requests must carry a valid MESSAGE-INTEGRITY");
     } else {
