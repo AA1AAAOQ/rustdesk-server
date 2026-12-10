@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 
@@ -481,6 +481,12 @@ pub async fn run(
     let limiter = RateLimiter::new(STUN_BURST, STUN_RATE, STUN_GLOBAL_RATE);
     log::info!("STUN responder listening on {bind}");
     let mut buf = [0u8; 1500];
+    // A request the responder refuses leaves no other trace, so an operator cannot tell "nobody
+    // asked" from "callers are being turned away" - and a deployment that upgrades the server
+    // before its clients would look completely idle. Count the refusals instead, reported at most
+    // once a minute: the rate is what matters, and an unauthenticated prober can drive it high.
+    let mut refused: u64 = 0;
+    let mut last_report = Instant::now();
     loop {
         let (n, src) = match socket.recv_from(&mut buf).await {
             Ok(v) => v,
@@ -494,19 +500,25 @@ pub async fn run(
         }
         let origin = socket.local_addr().unwrap_or(bind);
         let other = alt_socket.as_ref().and_then(|s| s.local_addr().ok());
-        if let Some((resp, use_alt)) =
-            binding_response(&buf[..n], src, origin, other, auth.as_ref())
-        {
-            let s = if use_alt {
-                alt_socket.as_ref()
-            } else {
-                Some(&socket)
-            };
-            if let Some(s) = s {
-                if let Err(err) = s.send_to(&resp, src).await {
-                    log::trace!("STUN reply to {src} failed: {err}");
+        match binding_response(&buf[..n], src, origin, other, auth.as_ref()) {
+            Some((resp, use_alt)) => {
+                let s = if use_alt {
+                    alt_socket.as_ref()
+                } else {
+                    Some(&socket)
+                };
+                if let Some(s) = s {
+                    if let Err(err) = s.send_to(&resp, src).await {
+                        log::trace!("STUN reply to {src} failed: {err}");
+                    }
                 }
             }
+            None => refused += 1,
+        }
+        if refused > 0 && last_report.elapsed() >= Duration::from_secs(60) {
+            log::warn!("STUN refused {refused} request(s) in the last minute, last from {src}");
+            refused = 0;
+            last_report = Instant::now();
         }
     }
 }
